@@ -90,3 +90,10 @@ export type Order = typeof orders.$inferSelect;
 export type Inquiry = typeof inquiries.$inferSelect;
 export type GalleryPhoto = typeof galleryPhotos.$inferSelect;
 export type RentalItem = typeof rentalItems.$inferSelect;
+
+/** Fixed-window counters shared by every server instance (login attempts, form and upload limits). */
+export const rateLimits = pgTable("rate_limits", {
+  key: text("key").primaryKey(),
+  count: integer("count").notNull().default(0),
+  windowStart: timestamp("window_start", { withTimezone: true }).notNull().defaultNow(),
+});

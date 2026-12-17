@@ -6,8 +6,9 @@ import { updateTag } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { createSession, destroySession, passwordMatches, requireAdmin } from "@/lib/auth";
-import { blobEnabled } from "@/lib/blob";
+import { blobEnabled, isOwnBlobUrl } from "@/lib/blob";
 import { requireDb, schema } from "@/lib/db";
+import { clientIp, rateLimit } from "@/lib/rate-limit";
 import { adminConfigProblem } from "@/lib/setup-status";
 import type { Variant } from "@/lib/db/schema";
 import { slugify } from "@/lib/format";
@@ -15,19 +16,17 @@ import { slugify } from "@/lib/format";
 export type AdminState = { ok: boolean; message: string } | null;
 
 // ---------- Auth ----------
-const attempts = new Map<string, { n: number; at: number }>();
-
+// Limited per visitor IP (shared across server instances), so someone guessing
+// from one address can't lock Lydia out from hers.
 export async function login(_: AdminState, form: FormData): Promise<AdminState> {
   const problem = adminConfigProblem();
   if (problem) return { ok: false, message: problem };
-  const key = "admin";
-  const a = attempts.get(key);
-  if (a && a.n >= 5 && Date.now() - a.at < 10 * 60_000) return { ok: false, message: "Too many attempts. Try again in 10 minutes." };
+  if (!(await rateLimit(`login:${await clientIp()}`, 5, 10 * 60))) {
+    return { ok: false, message: "Too many attempts. Try again in 10 minutes." };
+  }
   if (!passwordMatches(String(form.get("password") ?? ""))) {
-    attempts.set(key, { n: (a && Date.now() - a.at < 10 * 60_000 ? a.n : 0) + 1, at: Date.now() });
     return { ok: false, message: "Incorrect password." };
   }
-  attempts.delete(key);
   await createSession();
   const next = String(form.get("next") ?? "/admin");
   redirect(next.startsWith("/admin") ? next : "/admin");
@@ -42,7 +41,7 @@ export async function logout() {
 function blobUrls(raw: FormDataEntryValue | null) {
   try {
     const list = JSON.parse(String(raw ?? "[]"));
-    return Array.isArray(list) ? list.filter((u): u is string => typeof u === "string" && /^https:\/\/[^/]+\.blob\.vercel-storage\.com\//.test(u)) : [];
+    return Array.isArray(list) ? list.filter((u): u is string => typeof u === "string" && isOwnBlobUrl(u)) : [];
   } catch {
     return [];
   }

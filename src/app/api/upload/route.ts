@@ -3,14 +3,17 @@ import { handleUploadPresigned, type HandleUploadPresignedBody } from "@vercel/b
 import { NextResponse } from "next/server";
 import { isAdmin } from "@/lib/auth";
 import { blobEnabled } from "@/lib/blob";
+import { ipFrom, rateLimit } from "@/lib/rate-limit";
 
 const MB = 1024 * 1024;
 
 type Rule = { allowedContentTypes: string[]; maximumSizeInBytes: number };
 
 /** Who may upload what, by folder. Visitors can only add inspiration files to enquiries. */
-async function ruleFor(pathname: string): Promise<Rule | null> {
+async function ruleFor(pathname: string, ip: string): Promise<Rule | null> {
   if (pathname.startsWith("inquiries/")) {
+    // Anyone may upload here, so cap it per visitor: 3 files on each of 5 enquiries an hour.
+    if (!(await rateLimit(`upload:${ip}`, 15, 60 * 60))) throw new Error("Too many uploads");
     return { allowedContentTypes: ["image/jpeg", "image/png", "image/webp", "image/heic", "application/pdf"], maximumSizeInBytes: 10 * MB };
   }
   if (/^(products|gallery|rentals)\//.test(pathname) && (await isAdmin())) {
@@ -39,7 +42,7 @@ export async function POST(request: Request) {
       // The SDK insists on a key up front, but only uses it to verify the callbacks refused above
       webhookPublicKey: process.env.BLOB_WEBHOOK_PUBLIC_KEY || "unused-no-callbacks",
       getSignedToken: async (pathname) => {
-        const rule = await ruleFor(pathname);
+        const rule = await ruleFor(pathname, ipFrom(request.headers));
         if (!rule) throw new Error("Not allowed");
         const token = await issueSignedToken({
           pathname,
@@ -54,6 +57,7 @@ export async function POST(request: Request) {
   } catch (e) {
     const message = (e as Error).message;
     console.error("[upload]", message);
+    if (message === "Too many uploads") return NextResponse.json({ error: "Too many uploads. Please try again later." }, { status: 429 });
     return NextResponse.json({ error: message === "Not allowed" ? "Not allowed" : "Upload could not be started." }, { status: message === "Not allowed" ? 403 : 400 });
   }
 }
