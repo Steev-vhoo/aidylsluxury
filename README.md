@@ -69,3 +69,5 @@ Changing the admin password: update `ADMIN_PASSWORD` in Vercel and redeploy. Cha
 - Deposit and balance payment links for events (currently invoiced manually)
 - Blocking dates when a rental item is fully booked
 - Logo file, map pin, legal review of the terms
+- CAPTCHA (e.g. Cloudflare Turnstile) on public forms and uploads: these are currently limited per visitor IP
+- Clearing out uploaded enquiry files that never got attached to a submitted enquiry

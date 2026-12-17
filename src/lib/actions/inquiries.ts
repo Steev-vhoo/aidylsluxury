@@ -1,9 +1,10 @@
 "use server";
 
 import { z } from "zod";
-import { blobEnabled } from "@/lib/blob";
+import { blobEnabled, isOwnBlobUrl } from "@/lib/blob";
 import { db, schema } from "@/lib/db";
 import { ownerEmail, sendMail, summarise } from "@/lib/notify";
+import { clientIp, rateLimit } from "@/lib/rate-limit";
 
 export type FormState = { ok: boolean; message: string; errors?: Record<string, string> } | null;
 
@@ -17,18 +18,18 @@ function attachments(raw: FormDataEntryValue | null) {
     if (!Array.isArray(list)) return [];
     return list
       .filter((u): u is string => typeof u === "string")
-      .filter((u) => {
-        try {
-          const url = new URL(u);
-          return url.protocol === "https:" && url.hostname.endsWith(".blob.vercel-storage.com");
-        } catch {
-          return false;
-        }
-      })
+      .filter(isOwnBlobUrl)
       .slice(0, 3);
   } catch {
     return [];
   }
+}
+
+const tooMany: FormState = { ok: false, message: "You’ve sent several requests in a short time. Please try again later, or message us on WhatsApp." };
+
+/** At most 5 form submissions per visitor IP per hour, across all three forms. */
+async function allowed() {
+  return rateLimit(`form:${await clientIp()}`, 5, 60 * 60);
 }
 
 function fieldErrors(err: z.ZodError) {
@@ -52,11 +53,13 @@ async function save(type: "event" | "balloon" | "contact", base: { name: string;
   const body = `${summarise({ Name: base.name, Email: base.email, Phone: base.phone, ...data })}${files.length ? `\n\nAttachments:\n${files.join("\n")}` : ""}`;
   await Promise.allSettled([
     sendMail({ to: ownerEmail(), subject: `New ${label.toLowerCase()} from ${base.name}`, text: body, replyTo: base.email }),
+    // The confirmation goes to whatever address was typed in, so it never repeats what
+    // the visitor wrote: otherwise the form could be used to send spam from our domain.
     type !== "contact" &&
       sendMail({
         to: base.email,
         subject: `We received your ${label.toLowerCase()} – Aidyl's Luxury`,
-        text: `Hi ${base.name},\n\nThank you for contacting Aidyl's Luxury. We will reply within 24 hours.\n\nA copy of your answers:\n\n${body}\n\nElegance in Every Detail\nWhatsApp +233 20 837 6516`,
+        text: `Hello,\n\nThank you for contacting Aidyl's Luxury. We have received your ${label.toLowerCase()} and will reply within 24 hours.\n\nIf you didn't send this, you can ignore this email.\n\nElegance in Every Detail\nWhatsApp +233 20 837 6516`,
       }),
   ]);
 }
@@ -86,6 +89,7 @@ export async function submitEventBooking(_: FormState, form: FormData): Promise<
   if (form.get("company_website")) return { ok: true, message: "Thank you!" }; // honeypot
   const parsed = eventSchema.safeParse(Object.fromEntries(form));
   if (!parsed.success) return { ok: false, message: "Please check the highlighted fields.", errors: fieldErrors(parsed.error) };
+  if (!(await allowed())) return tooMany;
   const { name, email: em, phone, consent, terms, ...rest } = parsed.data;
   void consent; void terms;
   try {
@@ -93,7 +97,7 @@ export async function submitEventBooking(_: FormState, form: FormData): Promise<
   } catch {
     return { ok: false, message: "Sorry, something went wrong. Please try again or message us on WhatsApp." };
   }
-  return { ok: true, message: "Thank you! We’ve received your request and will contact you within 24 hours. A copy has been sent to your email." };
+  return { ok: true, message: "Thank you! We’ve received your request and will contact you within 24 hours. A confirmation has been sent to your email." };
 }
 
 const balloonSchema = z.object({
@@ -121,6 +125,7 @@ export async function submitBalloonBooking(_: FormState, form: FormData): Promis
   raw.colours = form.getAll("colour").map(String).join(", ");
   const parsed = balloonSchema.safeParse(raw);
   if (!parsed.success) return { ok: false, message: "Please check the highlighted fields.", errors: fieldErrors(parsed.error) };
+  if (!(await allowed())) return tooMany;
   const files = attachments(form.get("attachments"));
   if (files.length === 0 && blobEnabled()) {
     return { ok: false, message: "Please upload an inspiration picture.", errors: { attachments: "Upload at least one inspiration picture" } };
@@ -132,7 +137,7 @@ export async function submitBalloonBooking(_: FormState, form: FormData): Promis
   } catch {
     return { ok: false, message: "Sorry, something went wrong. Please try again or message us on WhatsApp." };
   }
-  return { ok: true, message: "Thank you! A copy of your answers has been emailed to you. We’ll contact you within 24 hours with your invoice." };
+  return { ok: true, message: "Thank you! A confirmation has been emailed to you. We’ll contact you within 24 hours with your invoice." };
 }
 
 const contactSchema = z.object({
@@ -147,6 +152,7 @@ export async function submitContact(_: FormState, form: FormData): Promise<FormS
   if (form.get("company_website")) return { ok: true, message: "Thank you!" };
   const parsed = contactSchema.safeParse(Object.fromEntries(form));
   if (!parsed.success) return { ok: false, message: "Please check the highlighted fields.", errors: fieldErrors(parsed.error) };
+  if (!(await allowed())) return tooMany;
   const { name, email: em, phone, ...rest } = parsed.data;
   try {
     await save("contact", { name, email: em, phone: phone ?? "" }, rest, []);

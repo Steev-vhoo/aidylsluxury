@@ -1,12 +1,13 @@
 "use server";
 
-import { inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { findVariant, getRentalItems } from "@/lib/data";
 import { db, schema } from "@/lib/db";
 import type { OrderItem } from "@/lib/db/schema";
 import { sendOrderEmails } from "@/lib/orders";
 import { initializeTransaction, newReference, paystackEnabled, siteUrl } from "@/lib/paystack";
+import { clientIp, rateLimit } from "@/lib/rate-limit";
 
 export type CheckoutResult = { ok: true; redirectUrl: string } | { ok: false; message: string; errors?: Record<string, string> };
 
@@ -15,6 +16,13 @@ const customer = z.object({
   phone: z.string().trim().min(6, "Phone / WhatsApp is required").max(40),
   email: z.string().trim().email("Enter a valid email"),
 });
+
+const tooMany: CheckoutResult = { ok: false, message: "Too many orders in a short time. Please try again later, or order on WhatsApp." };
+
+/** At most 10 checkouts per visitor IP per hour (each one emails the address typed in). */
+async function allowed() {
+  return rateLimit(`checkout:${await clientIp()}`, 10, 60 * 60);
+}
 
 function errorsOf(err: z.ZodError) {
   const out: Record<string, string> = {};
@@ -85,12 +93,22 @@ export async function startCheckout(input: z.input<typeof shopInput>): Promise<C
   }
 
   const items: OrderItem[] = [];
+  const perProduct = new Map<string, { name: string; stock: number | null; qty: number }>();
   for (const l of d.lines) {
     const found = await findVariant(l.productId, l.variantId);
     if (!found || found.variant.pricePesewas == null) return { ok: false, message: "An item in your cart is no longer available. Please review your cart." };
     if (l.qty < found.product.minQty) return { ok: false, message: `${found.product.name} has a minimum order of ${found.product.minQty}.` };
+    const key = String(found.product.id);
+    const seen = perProduct.get(key);
+    perProduct.set(key, { name: found.product.name, stock: found.product.stock, qty: (seen?.qty ?? 0) + l.qty });
     items.push({ productId: found.product.id, name: found.product.name, variantId: found.variant.id, variantLabel: found.variant.label + (l.note ? ` · Note: ${l.note}` : ""), unitPesewas: found.variant.pricePesewas, qty: l.qty });
   }
+  for (const p of perProduct.values()) {
+    if (p.stock != null && p.qty > p.stock) {
+      return { ok: false, message: p.stock === 0 ? `${p.name} is sold out. Please review your cart.` : `Only ${p.stock} ${p.name} left. Please reduce the quantity in your cart.` };
+    }
+  }
+  if (!(await allowed())) return tooMany;
   const total = items.reduce((a, i) => a + i.unitPesewas * i.qty, 0);
   const methodLabel = { accra: "Delivery in Accra", outside: "Delivery outside Accra", pickup: "Pick up (Tantra, Accra)" }[d.method];
 
@@ -126,7 +144,7 @@ export async function startRentalBooking(input: z.input<typeof rentalInput>): Pr
   let catalogue = await getRentalItems();
   if (db) {
     const ids = d.items.map((i) => Number(i.id)).filter(Number.isFinite);
-    const rows = ids.length ? await db.select().from(schema.rentalItems).where(inArray(schema.rentalItems.id, ids)) : [];
+    const rows = ids.length ? await db.select().from(schema.rentalItems).where(and(inArray(schema.rentalItems.id, ids), eq(schema.rentalItems.active, true))) : [];
     catalogue = rows.map((r) => ({ id: r.id, name: r.name, group: r.group, pricePerDayPesewas: r.pricePerDayPesewas, quantity: r.quantity, imageUrl: r.imageUrl }));
   }
   const items: OrderItem[] = [];
@@ -139,6 +157,7 @@ export async function startRentalBooking(input: z.input<typeof rentalInput>): Pr
     items.push({ productId: item.id, name: item.name, variantId: "per-day", variantLabel: "per day", unitPesewas: item.pricePerDayPesewas ?? 0, qty: line.qty });
   }
   const total = items.reduce((a, i) => a + i.unitPesewas * i.qty, 0) * d.days;
+  if (!(await allowed())) return tooMany;
 
   return createOrderAndPay({
     kind: "rental", prefix: "RN", cust: d.customer, items, total,
